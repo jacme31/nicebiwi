@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from bisect import bisect_left, bisect_right
 import contextlib
 import inspect
 import io
@@ -13,12 +14,19 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, cast
+import xml.etree.ElementTree as ET
+
+from app_logs import console_log, install_console_capture
+
+install_console_capture()
 
 import matplotlib
 matplotlib.use("Agg")  # must be set before pyplot import
 import matplotlib.pyplot as plt
 
 from nicegui import app, events, ui
+from effort_plot import attach_heart_rate_to_segments, extract_heart_rate_samples, plot_effort
+from segment_export import segments_to_csv
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent
 SIBLING_BIWIPY = WORKSPACE_ROOT.parent / "biwipy"
@@ -41,11 +49,13 @@ from biwipy.analysis.anareswind import (
     plot_elevation_profile,
     plot_segments_evolution,
     compare_scenarios,
+    detect_real_climbs,
 )
 from biwipy.visualization.interactive_map import create_interactive_map
+import places_local
+from places import lookup_places, set_local_dir
 from biwipy.analysis.tactical_analysis import (
     analyze_echelon_opportunities,
-    print_echelon_report,
     merge_adjacent_zones,
 )
 
@@ -103,6 +113,7 @@ MODE_LABEL_KEYS = {
 GUI_SETTINGS_PATH = Path.home() / ".config" / "biwipy" / "GUIsettings.json"
 RUN_HISTORY_PATH = Path.home() / ".config" / "biwipy" / "run_history.json"
 MAX_RUN_HISTORY = 80
+REPLAY_RUN_KINDS = {"replay_no_weather", "replay_weather"}
 DEFAULT_PERSISTED_PARAMS = {
     "general_grib_dir": ".",
     "cyclist_params_dir": "/home/arquey/.config/biwipy/GUIparam/",
@@ -115,8 +126,39 @@ DEFAULT_PERSISTED_PARAMS = {
     "map_enable_animation": False,
     "map_distance_from_finish": False,
     "process_gpx_verbose": True,
+    "search_places": False,
+    "places_pbf_urls": places_local.DEFAULT_PBF_URL,
+    "places_data_dir": str(Path.home() / ".config" / "biwipy" / "places"),
     "min_crosswind_kmh": 20.0,
     "min_distance_m": 1000.0,
+    "climb_slope_threshold_pct": 3.0,
+    "climb_min_distance_m": 100.0,
+    "climb_sustain_threshold_pct": None,  # None = same as climb_slope_threshold_pct
+    "climb_gap_ratio": 0.0,
+    "climb_gap_min_distance_m": 0.0,
+    "climb_gap_max_distance_m": 0.0,
+    "climb_max_gap_segments": 0,
+    "climb_min_gap_slope_pct": 0.0,
+    "climb_hard_break_slope_pct": -100.0,
+    "climb_min_elevation_gain_m": 0.0,
+}
+
+# setting key -> (detect_real_climbs argument, min, max, step, format)
+CLIMB_EXTRA_PARAMS: dict[str, tuple[str, float, float, float, str]] = {
+    "climb_sustain_threshold_pct": ("sustain_threshold_pct", -100.0, 100.0, 0.5, "%.1f"),
+    "climb_gap_ratio": ("gap_ratio", 0.0, 10.0, 0.05, "%.2f"),
+    "climb_gap_min_distance_m": ("gap_min_distance_m", 0.0, 20000.0, 10.0, "%.0f"),
+    "climb_gap_max_distance_m": ("gap_max_distance_m", 0.0, 20000.0, 10.0, "%.0f"),
+    "climb_max_gap_segments": ("max_gap_segments", 0, 1000, 1, "%.0f"),
+    "climb_min_gap_slope_pct": ("min_gap_slope_pct", -100.0, 100.0, 0.5, "%.1f"),
+    "climb_hard_break_slope_pct": ("hard_break_slope_pct", -100.0, 100.0, 1.0, "%.1f"),
+    "climb_min_elevation_gain_m": ("min_elevation_gain_m", 0.0, 10000.0, 5.0, "%.0f"),
+}
+
+CLIMB_FORM_FIELDS: dict[str, tuple[float, float, float, str]] = {
+    "climb_slope_threshold_pct": (0.1, 20.0, 0.5, "%.1f"),
+    "climb_min_distance_m": (10.0, 20000.0, 50.0, "%.0f"),
+    **{key: spec[1:] for key, spec in CLIMB_EXTRA_PARAMS.items()},
 }
 
 state: dict[str, Any] = {
@@ -140,11 +182,18 @@ state: dict[str, Any] = {
     "plot_wind_rose_img": None,
     "plot_elevation_img": None,
     "plot_speed_wind_img": None,
+    "plot_power_comparison_img": None,
+    "plot_effort_img": None,
+    "gpx_has_sensor_power": False,
     "plots_gpx_name": None,
     "plot_compare_img": None,
     "interactive_map_url": None,
     "interactive_map_run_id": None,
     "interactive_map_title": None,
+    "climbs_text": None,
+    "places_build_status": "",
+    "places_build_running": False,
+    "climbs_run_id": None,
     "segments_cache": {},  # in-memory only: run_id -> raw segments list (not persisted)
     "is_busy": False,
     "busy_message": "",
@@ -268,6 +317,18 @@ def build_run_record(
 
     # Total run duration must come from simulation output, not raw GPX duration.
     simulation_duration_s = _float_or_none(getattr(getattr(result, "time", None), "total_seconds", None))
+    summary_statistics = capture_summary_statistics(
+        result,
+        label=state.get("gpx_name") or "Run",
+        include_sensor_power_comparison=run_kind in REPLAY_RUN_KINDS,
+    )
+    if run_kind in REPLAY_RUN_KINDS:
+        sensor_avg_power, sensor_count = calculate_avg_power(result, "sensor_power_w")
+        if sensor_avg_power is not None:
+            zero_floor_avg_power, zero_floor_count = calculate_avg_power(result, "power", floor_at_zero=True)
+            if zero_floor_avg_power is not None:
+                print(tr("power_avg_zero_floor", count=zero_floor_count, value=zero_floor_avg_power))
+            print(tr("power_avg_sensor", count=sensor_count, value=sensor_avg_power))
 
     return {
         "id": run_id,
@@ -310,10 +371,7 @@ def build_run_record(
         "weather": weather_context or {},
         "target": target_context or {},
         "summary_markdown": state.get("simulation_markdown") or "",
-        "summary_statistics": capture_summary_statistics(
-            result,
-            label=state.get("gpx_name") or "Run",
-        ),
+        "summary_statistics": summary_statistics,
     }
 
 
@@ -679,6 +737,32 @@ def _coerce_bool(raw_value: Any, fallback: bool) -> bool:
     return fallback
 
 
+def open_climb_help(key: str | None) -> None:
+    keys = list(CLIMB_FORM_FIELDS) if key is None else [key]
+    with ui.dialog() as dialog, ui.card().classes("w-full").style("max-width: 700px"):
+        ui.label(tr("climb_help_title")).classes("text-h6")
+        with ui.scroll_area().classes("w-full").style("max-height: 60vh"):
+            for k in keys:
+                ui.markdown(f"**{tr(f'setup_{k}')}**  \n{tr(f'climb_help_{k}')}")
+        ui.button(tr("close"), on_click=dialog.close).props("flat")
+    dialog.open()
+
+
+def _normalize_climb_extras(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, (_, min_value, max_value, _, _) in CLIMB_EXTRA_PARAMS.items():
+        default = DEFAULT_PERSISTED_PARAMS[key]
+        value = _coerce_float(raw.get(key), default if default is not None else 0.0, min_value)
+        if raw.get(key) is None:
+            value = default
+        elif value > max_value:
+            value = default
+        if key == "climb_max_gap_segments" and value is not None:
+            value = int(value)
+        out[key] = value
+    return out
+
+
 def normalize_gui_settings(raw: dict[str, Any]) -> dict[str, Any]:
     model = str(raw.get("weather_model", DEFAULT_PERSISTED_PARAMS["weather_model"]))
     model = model.upper().strip()
@@ -705,9 +789,15 @@ def normalize_gui_settings(raw: dict[str, Any]) -> dict[str, Any]:
         "map_enable_animation": _coerce_bool(raw.get("map_enable_animation"), DEFAULT_PERSISTED_PARAMS["map_enable_animation"]),
         "map_distance_from_finish": _coerce_bool(raw.get("map_distance_from_finish"), DEFAULT_PERSISTED_PARAMS["map_distance_from_finish"]),
         "process_gpx_verbose": _coerce_bool(raw.get("process_gpx_verbose"), DEFAULT_PERSISTED_PARAMS["process_gpx_verbose"]),
+        "search_places": _coerce_bool(raw.get("search_places"), DEFAULT_PERSISTED_PARAMS["search_places"]),
+        "places_pbf_urls": "\n".join(places_local.parse_urls(raw.get("places_pbf_urls"))) or DEFAULT_PERSISTED_PARAMS["places_pbf_urls"],
+        "places_data_dir": str(raw.get("places_data_dir") or "").strip() or DEFAULT_PERSISTED_PARAMS["places_data_dir"],
         "min_crosswind_kmh": _coerce_float(raw.get("min_crosswind_kmh"), DEFAULT_PERSISTED_PARAMS["min_crosswind_kmh"], 1.0),
         "min_distance_m": _coerce_float(raw.get("min_distance_m"), DEFAULT_PERSISTED_PARAMS["min_distance_m"], 50.0),
-    }
+        "climb_slope_threshold_pct": _coerce_float(raw.get("climb_slope_threshold_pct"), DEFAULT_PERSISTED_PARAMS["climb_slope_threshold_pct"], 0.1),
+        "climb_min_distance_m": _coerce_float(raw.get("climb_min_distance_m"), DEFAULT_PERSISTED_PARAMS["climb_min_distance_m"], 10.0),
+                **_normalize_climb_extras(raw),
+            }
 
 
 def collect_persisted_settings_from_state() -> dict[str, Any]:
@@ -724,8 +814,14 @@ def collect_persisted_settings_from_state() -> dict[str, Any]:
         "map_enable_animation": bool(params["map_enable_animation"]),
         "map_distance_from_finish": bool(params["map_distance_from_finish"]),
         "process_gpx_verbose": bool(params["process_gpx_verbose"]),
+        "search_places": bool(params.get("search_places", False)),
+        "places_data_dir": str(params.get("places_data_dir") or DEFAULT_PERSISTED_PARAMS["places_data_dir"]),
+        "places_pbf_urls": str(params.get("places_pbf_urls") or DEFAULT_PERSISTED_PARAMS["places_pbf_urls"]),
         "min_crosswind_kmh": float(params["min_crosswind_kmh"]),
         "min_distance_m": float(params["min_distance_m"]),
+        "climb_slope_threshold_pct": float(params["climb_slope_threshold_pct"]),
+        "climb_min_distance_m": float(params["climb_min_distance_m"]),
+        **{key: params.get(key, DEFAULT_PERSISTED_PARAMS[key]) for key in CLIMB_EXTRA_PARAMS},
     }
 
 
@@ -1320,7 +1416,42 @@ def _segments_for_echelon(source: Any) -> list | None:
     return None
 
 
-def capture_summary_statistics(result: Any, label: str = "") -> str:
+def calculate_avg_power(
+    source: Any,
+    power_key: str,
+    floor_at_zero: bool = False,
+) -> tuple[float | None, int]:
+    segments = _segments_for_echelon(source)
+    if not segments:
+        return None, 0
+
+    weighted_power = 0.0
+    moving_time = 0.0
+    segment_count = 0
+    for segment in segments:
+        try:
+            duration_s = float(segment.get("time_s"))
+            speed_m_s = float(segment.get("speed_m_s"))
+            power_w = float(segment.get(power_key))
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(value) for value in (duration_s, speed_m_s, power_w)):
+            continue
+        if duration_s <= 0 or speed_m_s < 1.0:
+            continue
+
+        weighted_power += (max(0.0, power_w) if floor_at_zero else power_w) * duration_s
+        moving_time += duration_s
+        segment_count += 1
+
+    return (weighted_power / moving_time, segment_count) if moving_time > 0 else (None, 0)
+
+
+def capture_summary_statistics(
+    result: Any,
+    label: str = "",
+    include_sensor_power_comparison: bool = False,
+) -> str:
     """Run print_summary_statistics and capture its stdout as a string."""
     buffer = io.StringIO()
     previous_output_lang = os.environ.get("OUTPUT_LANG")
@@ -1337,6 +1468,16 @@ def capture_summary_statistics(result: Any, label: str = "") -> str:
         else:
             os.environ["OUTPUT_LANG"] = previous_output_lang
 
+    if include_sensor_power_comparison:
+        sensor_avg_power, sensor_count = calculate_avg_power(result, "sensor_power_w")
+        if sensor_avg_power is not None:
+            zero_floor_avg_power, zero_floor_count = calculate_avg_power(result, "power", floor_at_zero=True)
+            if zero_floor_avg_power is not None:
+                buffer.write(
+                    f"\n{tr('power_avg_zero_floor', count=zero_floor_count, value=zero_floor_avg_power)}\n"
+                )
+            buffer.write(f"{tr('power_avg_sensor', count=sensor_count, value=sensor_avg_power)}\n")
+
     if bool(state["params"].get("is_race", False)):
         segments = _segments_for_echelon(result)
         if segments:
@@ -1349,31 +1490,55 @@ def capture_summary_statistics(result: Any, label: str = "") -> str:
                     min_distance_m=min_distance_m,
                 )
                 buffer.write(
-                    f"\n[Seuils bordures utilises] vent de cote >= {min_crosswind_kmh:.1f} km/h, "
-                    f"distance >= {min_distance_m:.0f} m\n"
+                    f"\n{tr('echelon_header', crosswind=min_crosswind_kmh, dist=min_distance_m)}\n\n"
                 )
-                with contextlib.redirect_stdout(buffer):
-                    print_echelon_report(zones)
-
                 # get_time_at_km only exists on a full Simulator result, not on cached raw segments.
                 get_time_at_km = getattr(result, "get_time_at_km", None)
-                if zones and callable(get_time_at_km):
-                    # Merge zones the same way print_echelon_report does, so times match the displayed zones.
-                    merged_zones = merge_adjacent_zones(zones)
-                    buffer.write("\nHeures de passage estimees dans les zones de bordure :\n")
+                merged_zones = merge_adjacent_zones(zones)
+                if not merged_zones:
+                    buffer.write(f"{tr('echelon_none')}\n")
+                else:
+                    high_count = sum(1 for z in merged_zones if z.get("risk") == "HIGH")
+                    medium_count = sum(1 for z in merged_zones if z.get("risk") == "MEDIUM")
+                    total_km = sum(float(z.get("distance_m", 0.0)) for z in merged_zones) / 1000.0
+                    buffer.write(
+                        f"- {tr('echelon_high_count', count=high_count)}\n"
+                        f"- {tr('echelon_medium_count', count=medium_count)}\n"
+                        f"- {tr('echelon_total_exposed', km=total_km)}\n\n"
+                    )
+                    headers = [tr(k) for k in (
+                        "echelon_col_risk", "echelon_col_start", "echelon_col_end", "echelon_col_length",
+                        "echelon_col_crosswind", "echelon_col_bearing", "echelon_col_wind", "echelon_col_zones",
+                        "echelon_col_time",
+                    )]
+                    buffer.write("| " + " | ".join(headers) + " |\n")
+                    buffer.write("|" + "|".join([":---"] + ["---:"] * (len(headers) - 1)) + "|\n")
                     for zone in merged_zones:
-                        km_mid = 0.5 * (float(zone.get("km_start", 0.0)) + float(zone.get("km_end", 0.0)))
-                        passage_time = get_time_at_km(km_mid)
-                        # get_time_at_km returns UTC; display in the local system timezone.
-                        time_txt = passage_time.astimezone().strftime("%H:%M:%S") if passage_time is not None else "n/a"
+                        km_start = float(zone.get("km_start", 0.0))
+                        km_end = float(zone.get("km_end", 0.0))
+                        time_txt = "n/a"
+                        if callable(get_time_at_km):
+                            # get_time_at_km returns UTC; display in the local system timezone.
+                            passage_time = get_time_at_km(0.5 * (km_start + km_end))
+                            if passage_time is not None:
+                                time_txt = passage_time.astimezone().strftime("%H:%M:%S")
                         buffer.write(
-                            f"  - km {zone.get('km_start', 0.0):.1f} -> {zone.get('km_end', 0.0):.1f} "
-                            f"({zone.get('risk', '?')}) : passage estime a {time_txt}\n"
+                            f"| {zone.get('risk', '?')} | {km_start:.2f} | {km_end:.2f} "
+                            f"| {float(zone.get('distance_m', 0.0)) / 1000.0:.2f} "
+                            f"| {float(zone.get('crosswind_kmh', 0.0)):.1f} "
+                            f"| {_fmt_zone_value(zone.get('bearing'))} | {_fmt_zone_value(zone.get('wind_direction'))} "
+                            f"| {zone.get('segments', 1)} | {time_txt} |\n"
                         )
             except Exception as exc:
                 buffer.write(f"\n[Erreur analyze_echelon_opportunities: {exc}]")
 
     return buffer.getvalue()
+
+
+def _fmt_zone_value(value: Any) -> str:
+    if isinstance(value, (int, float)):
+        return f"{value:.0f}"
+    return "n/a" if value is None else str(value)
 
 
 def get_active_run_statistics_text(active_run: dict[str, Any] | None) -> str:
@@ -1386,12 +1551,21 @@ def get_active_run_statistics_text(active_run: dict[str, Any] | None) -> str:
 
     simulation_result = state.get("simulation_result")
     simulation_result_run_id = str(state.get("simulation_result_run_id") or "")
+    include_sensor_power_comparison = active_run.get("kind") in REPLAY_RUN_KINDS
     if simulation_result is not None and run_id and run_id == simulation_result_run_id:
-        return capture_summary_statistics(simulation_result, label=label)
+        return capture_summary_statistics(
+            simulation_result,
+            label=label,
+            include_sensor_power_comparison=include_sensor_power_comparison,
+        )
 
     cached_segments = state.get("segments_cache", {}).get(run_id)
     if cached_segments:
-        return capture_summary_statistics(cached_segments, label=label)
+        return capture_summary_statistics(
+            cached_segments,
+            label=label,
+            include_sensor_power_comparison=include_sensor_power_comparison,
+        )
 
     return str(active_run.get("summary_statistics") or "")
 
@@ -1400,6 +1574,8 @@ def _clear_plots() -> None:
     state["plot_wind_rose_img"] = None
     state["plot_elevation_img"] = None
     state["plot_speed_wind_img"] = None
+    state["plot_power_comparison_img"] = None
+    state["plot_effort_img"] = None
     state["plots_gpx_name"] = None
     state["plot_compare_img"] = None
 
@@ -1434,7 +1610,7 @@ def _get_active_run_segments() -> list | None:
             return cached
 
     result = state.get("simulation_result")
-    if result is None:
+    if result is None or not active_run_id or active_run_id != str(state.get("simulation_result_run_id") or ""):
         return None
 
     try:
@@ -1444,6 +1620,19 @@ def _get_active_run_segments() -> list | None:
         return raw
     except Exception:
         return None
+
+
+def download_active_segments_csv() -> None:
+    segments = _get_active_run_segments()
+    if not segments:
+        ui.notify(tr("segments_csv_unavailable"), type="warning")
+        return
+    try:
+        content = segments_to_csv(segments)
+    except (TypeError, ValueError) as exc:
+        ui.notify(tr("segments_csv_error", error=exc), type="negative")
+        return
+    ui.download(content, filename="segments.csv", media_type="text/csv; charset=utf-8")
 
 
 async def generate_interactive_map_for_active_run() -> None:
@@ -1487,6 +1676,120 @@ async def generate_interactive_map_for_active_run() -> None:
 
     ui.notify(tr("interactive_map_generated"), type="positive")
     _open_url_in_new_tab(url)
+    refresh_all()
+
+
+def _format_climbs_text(segments: list, slope_pct: float, min_dist_m: float) -> str:
+    extras = {
+        arg: state["params"].get(key, DEFAULT_PERSISTED_PARAMS[key])
+        for key, (arg, *_rest) in CLIMB_EXTRA_PARAMS.items()
+    }
+    climbs = detect_real_climbs(segments, slope_pct, min_dist_m, **extras)
+    all_params = {"slope_threshold_pct": slope_pct, "min_distance_m": min_dist_m, **extras}
+    items = [f"{name}={'auto' if value is None else format(value, 'g')}" for name, value in all_params.items()]
+    params_lines = ["- " + ", ".join(items[i:i + 3]) for i in range(0, len(items), 3)]
+    if not climbs:
+        return "\n".join([tr("climbs_none"), "", *params_lines])
+    with_places = bool(state["params"].get("search_places", False))
+    place_names: list[str] = []
+    if with_places:
+        set_local_dir(str(state["params"].get("places_data_dir") or ""))
+        place_names = lookup_places(
+            [(float(c["summit_lat"]), float(c["summit_lon"])) for c in climbs]
+        )
+    headers = [tr(k) for k in (
+        "climbs_col_n", "climbs_col_start", "climbs_col_end", "climbs_col_length",
+        "climbs_col_gain", "climbs_col_avg", "climbs_col_max",
+    )]
+    if with_places:
+        headers.append(tr("climbs_col_place"))
+    lines = [
+        tr("climbs_header", count=len(climbs)),
+        "",
+        *params_lines,
+        "",
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(["---:"] * 7 + [":---"] * (len(headers) - 7)) + "|",
+    ]
+    for n, climb in enumerate(climbs, start=1):
+        first = int(climb["segment_start_idx"])
+        last = int(climb["segment_end_idx"])
+        max_slope = max(
+            float(s.get("slope_terrain", s.get("slope", 0.0))) for s in segments[first:last + 1]
+        ) * 100.0
+        lines.append(
+            f"| {n} | {float(climb['start_km']):.2f} | {float(climb['end_km']):.2f} "
+            f"| {float(climb['distance_m']):.0f} | {float(climb['elevation_gain_m']):.0f} "
+            f"| {float(climb['avg_slope_pct']):.1f} | {max_slope:.1f} |"
+            + (f" {(place_names[n - 1] or '-').replace('|', '/')} |" if with_places else "")
+        )
+    return "\n".join(lines)
+
+
+async def detect_climbs_for_active_run() -> None:
+    if state.get("is_busy"):
+        return
+    active_run = get_active_run()
+    if active_run is None:
+        ui.notify(tr("interactive_map_no_run"), type="warning")
+        return
+
+    segments = await asyncio.to_thread(_get_active_run_segments)
+    if not segments:
+        ui.notify(tr("climbs_no_segments"), type="warning")
+        return
+
+    slope_pct = float(state["params"].get("climb_slope_threshold_pct", DEFAULT_PERSISTED_PARAMS["climb_slope_threshold_pct"]))
+    min_dist_m = float(state["params"].get("climb_min_distance_m", DEFAULT_PERSISTED_PARAMS["climb_min_distance_m"]))
+    with_places = bool(state["params"].get("search_places", False))
+    set_busy(tr("climbs_busy_places") if with_places else tr("climbs_busy"))
+    try:
+        text = await asyncio.to_thread(_format_climbs_text, segments, slope_pct, min_dist_m)
+    except Exception as exc:
+        ui.notify(tr("climbs_error", error=exc), type="negative")
+        return
+    finally:
+        set_busy(None)
+
+    state["climbs_text"] = text
+    state["climbs_run_id"] = str(active_run.get("id") or "")
+    refresh_all()
+
+
+async def build_local_places_action(append: bool = False) -> None:
+    if state.get("places_build_running"):
+        return
+    data_dir = str(state["setup_form"].get("places_data_dir") or DEFAULT_PERSISTED_PARAMS["places_data_dir"]).strip()
+
+    def _progress(message: str) -> None:
+        state["places_build_status"] = message
+
+    urls = str(state["setup_form"].get("places_pbf_urls") or DEFAULT_PERSISTED_PARAMS["places_pbf_urls"])
+    # Keep the places settings used for the build, even if the setup form is left without saving.
+    state["params"]["places_data_dir"] = data_dir
+    state["params"]["places_pbf_urls"] = "\n".join(places_local.parse_urls(urls))
+    try:
+        save_gui_settings(collect_persisted_settings_from_state())
+    except Exception as exc:
+        ui.notify(tr("setup_invalid", error=exc), type="warning")
+    state["places_build_running"] = True
+    _progress(tr("places_build_started"))
+    try:
+        await asyncio.to_thread(
+            lambda: places_local.build_local_places(data_dir, urls, _progress, append=append)
+        )
+    except Exception as exc:
+        state["places_build_status"] = tr("places_build_error", error=exc)
+        ui.notify(tr("places_build_error", error=exc), type="negative")
+        return
+    finally:
+        state["places_build_running"] = False
+    ui.notify(tr("places_build_done"), type="positive")
+
+
+def clear_climbs() -> None:
+    state["climbs_text"] = None
+    state["climbs_run_id"] = None
     refresh_all()
 
 
@@ -1553,6 +1856,72 @@ async def generate_plot_speed_wind() -> None:
         attributes=["speed_m_s", "wind_along"],
         x_axis="distance",
         title=tr("plot_speed_wind_title", name=gpx_name),
+    )
+
+
+def plot_power_comparison(
+    segments: list[dict[str, Any]],
+    title: str,
+    calculated_label: str,
+    sensor_label: str,
+) -> tuple[Any, Any] | tuple[None, None]:
+    distances_km: list[float] = []
+    calculated_w: list[float] = []
+    sensor_distances_km: list[float] = []
+    sensor_w: list[float] = []
+    cumulative_distance_m = 0.0
+
+    for segment in segments:
+        distance_m = float(segment.get("distance", 0.0) or 0.0)
+        midpoint_km = (cumulative_distance_m + distance_m / 2.0) / 1000.0
+        calculated = segment.get("power")
+        if calculated is not None:
+            distances_km.append(midpoint_km)
+            calculated_w.append(max(0.0, float(calculated)))
+        measured = segment.get("sensor_power_w")
+        if measured is not None:
+            sensor_distances_km.append(midpoint_km)
+            sensor_w.append(float(measured))
+        cumulative_distance_m += distance_m
+
+    if not sensor_w:
+        return None, None
+
+    fig, axis = plt.subplots(figsize=(12, 4.5))
+    if calculated_w:
+        axis.plot(distances_km, calculated_w, label=calculated_label, linewidth=1.2)
+    axis.plot(sensor_distances_km, sensor_w, label=sensor_label, linewidth=1.2, alpha=0.85)
+    axis.set_title(title)
+    axis.set_xlabel(tr("plot_power_distance_axis"))
+    axis.set_ylabel(tr("plot_power_axis"))
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    fig.tight_layout()
+    return fig, axis
+
+
+async def generate_plot_power_comparison() -> None:
+    gpx_name = state.get("gpx_name") or "Run"
+    await _generate_plot(
+        "plot_power_comparison_img",
+        plot_power_comparison,
+        title=tr("plot_power_comparison_title", name=gpx_name),
+        calculated_label=tr("plot_power_calculated"),
+        sensor_label=tr("plot_power_sensor"),
+    )
+
+
+async def generate_plot_effort() -> None:
+    gpx_name = state.get("gpx_name") or "Run"
+    await _generate_plot(
+        "plot_effort_img",
+        plot_effort,
+        title=tr("plot_effort_title", name=gpx_name),
+        distance_label=tr("plot_power_distance_axis"),
+        power_label=tr("plot_effort_power"),
+        slope_label=tr("plot_effort_slope"),
+        heart_rate_label=tr("plot_effort_heart_rate"),
+        window=int(state["params"].get("smoothing_window", 17)),
     )
 
 
@@ -2010,6 +2379,80 @@ async def run_simulation_action() -> None:
     await run_no_weather_simulation()
 
 
+def extract_gpx_power_samples(gpx_bytes: bytes) -> list[tuple[datetime, float]]:
+    root = ET.fromstring(gpx_bytes)
+    samples: list[tuple[datetime, float]] = []
+
+    for point in root.iter():
+        if point.tag.rsplit("}", 1)[-1].lower() != "trkpt":
+            continue
+
+        time_node = next(
+            (child for child in point if child.tag.rsplit("}", 1)[-1].lower() == "time"),
+            None,
+        )
+        if time_node is None or not time_node.text:
+            continue
+        try:
+            point_time = datetime.fromisoformat(time_node.text.strip().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+
+        for node in point.iter():
+            name = node.tag.rsplit("}", 1)[-1].lower()
+            if name not in {"power", "powerinwatts", "watts"} or not node.text:
+                continue
+            try:
+                power_w = float(node.text.strip())
+            except ValueError:
+                continue
+            if math.isfinite(power_w) and power_w >= 0:
+                samples.append((point_time, power_w))
+                break
+
+    return sorted(samples, key=lambda sample: sample[0])
+
+
+def attach_sensor_power_to_segments(
+    segments: list[dict[str, Any]],
+    samples: list[tuple[datetime, float]],
+) -> int:
+    if not segments or not samples:
+        return 0
+
+    sample_times = [sample[0] for sample in samples]
+    assigned = 0
+    for segment in segments:
+        start = segment.get("gpxtime_start")
+        end = segment.get("gpxtime_end")
+        if not isinstance(start, datetime) or not isinstance(end, datetime) or end < start:
+            continue
+
+        first = bisect_left(sample_times, start)
+        after_last = bisect_right(sample_times, end)
+        interval_samples = samples[first:after_last]
+        if interval_samples:
+            power_w = sum(sample[1] for sample in interval_samples) / len(interval_samples)
+        else:
+            midpoint = start + (end - start) / 2
+            right = bisect_left(sample_times, midpoint)
+            if right == 0 or right == len(samples):
+                continue
+            before_time, before_power = samples[right - 1]
+            after_time, after_power = samples[right]
+            elapsed = (midpoint - before_time).total_seconds()
+            duration = (after_time - before_time).total_seconds()
+            if duration <= 0:
+                continue
+            ratio = elapsed / duration
+            power_w = before_power + (after_power - before_power) * ratio
+
+        segment["sensor_power_w"] = power_w
+        assigned += 1
+
+    return assigned
+
+
 async def on_gpx_upload(event: events.UploadEventArguments) -> None:
     analyzer = RouteAnalyzer()
     temp_path = ""
@@ -2024,6 +2467,12 @@ async def on_gpx_upload(event: events.UploadEventArguments) -> None:
             temp_path,
             verbose=bool(state["params"].get("process_gpx_verbose", True)),
         )
+        power_samples = extract_gpx_power_samples(uploaded_bytes)
+        state["gpx_has_sensor_power"] = bool(
+            attach_sensor_power_to_segments(gpx_result.segments, power_samples)
+        )
+        heart_rate_samples, has_heart_rate = extract_heart_rate_samples(uploaded_bytes)
+        heart_rate_count = attach_heart_rate_to_segments(gpx_result.segments, heart_rate_samples)
         upload_name = extract_uploaded_name(event)
 
         state["gpx_result"] = gpx_result
@@ -2036,9 +2485,12 @@ async def on_gpx_upload(event: events.UploadEventArguments) -> None:
         state["status_message"] = tr("route_loaded", name=upload_name)
 
         ui.notify(tr("analysis_ok"), type="positive")
+        if has_heart_rate and not heart_rate_count:
+            ui.notify(tr("heart_rate_unmatched"), type="warning")
         refresh_all()
     except Exception as exc:
         state["status_message"] = tr("analysis_error", error=exc)
+        state["gpx_has_sensor_power"] = False
         state["simulation_result"] = None
         state["simulation_result_run_id"] = None
         state["simulation_markdown"] = f"### {tr('analysis_error_title')}\n\n`{exc}`"
@@ -2350,11 +2802,61 @@ def weather_pas_options() -> dict[int, str]:
     }
 
 
+def open_logs() -> None:
+    with ui.dialog() as dialog, ui.card().classes("w-full").style("max-width: 1000px"):
+        ui.label(tr("logs_title")).classes("text-h6")
+        ui.label(tr("logs_help")).classes("text-caption text-grey-7")
+        log_view = ui.textarea(value=console_log.snapshot()).props(
+            'readonly outlined input-style="height: 50vh; font-family: monospace; white-space: pre"'
+        ).classes("w-full")
+
+        def update_logs() -> None:
+            text = console_log.snapshot()
+            if text != log_view.value:
+                log_view.set_value(text)
+
+        ui.timer(1.0, update_logs)
+        with ui.row().classes("w-full justify-end"):
+            ui.button(tr("close"), on_click=dialog.close).props("flat")
+
+    dialog.on("hide", dialog.delete)
+    dialog.open()
+
+
+def open_shutdown_confirmation() -> None:
+    with ui.dialog() as dialog, ui.card().classes("w-96"):
+        ui.label(tr("shutdown_title")).classes("text-h6")
+        ui.label(tr("shutdown_confirm")).classes("text-body2")
+
+        async def shutdown() -> None:
+            try:
+                await ui.run_javascript(
+                    "const notice = document.createElement('div');"
+                    "notice.style.cssText = 'position:fixed;inset:0;z-index:99999;background:white;"
+                    "display:flex;align-items:center;justify-content:center;font:20px sans-serif';"
+                    f"notice.textContent = {json.dumps(tr('shutdown_stopped'))};"
+                    "document.body.appendChild(notice);"
+                    "setTimeout(() => window.close(), 250);"
+                )
+            finally:
+                app.shutdown()
+
+        with ui.row().classes("w-full justify-end"):
+            ui.button(tr("action_cancel"), on_click=dialog.close).props("flat")
+            ui.button(tr("shutdown_button"), on_click=shutdown).props("unelevated color=negative")
+
+    dialog.on("hide", dialog.delete)
+    dialog.open()
+
+
 @ui.refreshable
 def header_panel() -> None:
     with ui.row().classes("w-full items-start justify-between gap-4"):
         with ui.column().classes("gap-1"):
-            ui.label(tr("app_title")).classes("text-h4 text-weight-bold")
+            with ui.row().classes("items-center gap-2"):
+                ui.label(tr("app_title")).classes("text-h4 text-weight-bold")
+                ui.button(icon="article", on_click=open_logs).props("flat round dense").tooltip(tr("logs_title"))
+                ui.button(icon="power_settings_new", on_click=open_shutdown_confirmation).props("flat round dense color=negative").tooltip(tr("shutdown_button"))
             ui.label(tr("app_subtitle")).classes("text-subtitle2 text-grey-7")
         with ui.row().classes("items-center gap-2"):
             if not state.get("needs_setup"):
@@ -2611,6 +3113,44 @@ def setup_panel() -> None:
                 format="%.0f",
                 on_change=lambda e: set_setup_field("min_distance_m", float(e.value) if e.value is not None else DEFAULT_PERSISTED_PARAMS["min_distance_m"]),
             ).classes("w-full")
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label(tr("climb_help_section")).classes("text-subtitle2")
+                ui.button(tr("climb_help_all"), icon="help_outline", on_click=lambda: open_climb_help(None)).props("flat dense")
+            for climb_key, (c_min, c_max, c_step, c_fmt) in CLIMB_FORM_FIELDS.items():
+                is_int = climb_key == "climb_max_gap_segments"
+                climb_number = ui.number(
+                    tr(f"setup_{climb_key}"),
+                    value=state["setup_form"].get(climb_key, DEFAULT_PERSISTED_PARAMS[climb_key]),
+                    min=c_min,
+                    max=c_max,
+                    step=c_step,
+                    format=c_fmt,
+                    on_change=lambda e, k=climb_key, i=is_int: set_setup_field(
+                        k,
+                        (int(e.value) if i else float(e.value)) if e.value is not None else DEFAULT_PERSISTED_PARAMS[k],
+                    ),
+                ).classes("w-full")
+                with climb_number.add_slot("append"):
+                    ui.button(icon="help_outline", on_click=lambda k=climb_key: open_climb_help(k)).props("flat round dense")
+            ui.switch(
+                tr("setup_search_places"),
+                value=bool(state["setup_form"].get("search_places", False)),
+                on_change=lambda e: set_setup_field("search_places", bool(e.value)),
+            )
+            ui.input(
+                tr("setup_places_data_dir"),
+                value=state["setup_form"].get("places_data_dir", DEFAULT_PERSISTED_PARAMS["places_data_dir"]),
+                on_change=lambda e: set_setup_field("places_data_dir", str(e.value or "")),
+            ).classes("w-full")
+            ui.textarea(
+                tr("setup_places_pbf_urls"),
+                value=state["setup_form"].get("places_pbf_urls", DEFAULT_PERSISTED_PARAMS["places_pbf_urls"]),
+                on_change=lambda e: set_setup_field("places_pbf_urls", str(e.value or "")),
+            ).classes("w-full").props("autogrow")
+            with ui.row().classes("w-full items-center gap-2"):
+                ui.button(tr("places_add"), icon="playlist_add", on_click=lambda: build_local_places_action(True)).props("outline")
+                ui.button(tr("places_build"), icon="download", on_click=lambda: build_local_places_action(False)).props("outline")
+                ui.label().bind_text_from(state, "places_build_status").classes("text-caption text-grey-7")
             ui.switch(
                 tr("setup_map_enable_animation"),
                 value=bool(state["setup_form"].get("map_enable_animation", False)),
@@ -2905,6 +3445,14 @@ def results_panel() -> None:
     active_run = get_active_run()
     gpx_result = state.get("gpx_result")
     route_status = state.get("gpx_name") or tr("route_pending")
+    active_run_id = str(active_run.get("id") or "") if active_run is not None else ""
+    power_comparison_enabled = bool(
+        active_run is not None
+        and active_run.get("kind") in REPLAY_RUN_KINDS
+        and state.get("gpx_has_sensor_power")
+        and state.get("simulation_result") is not None
+        and active_run_id == str(state.get("simulation_result_run_id") or "")
+    )
 
     if active_run is None:
         simulation_status = tr("simulation_pending")
@@ -3020,6 +3568,19 @@ def results_panel() -> None:
                                     ]
                                 )
                             )
+                            export_available = bool(
+                                state.get("segments_cache", {}).get(active_run_id)
+                                or (
+                                    state.get("simulation_result") is not None
+                                    and active_run_id == str(state.get("simulation_result_run_id") or "")
+                                )
+                            )
+                            export_button = ui.button(
+                                tr("segments_csv_download"), icon="download", on_click=download_active_segments_csv,
+                            ).props("outline")
+                            export_button.set_enabled(export_available)
+                            if not export_available:
+                                export_button.tooltip(tr("segments_csv_unavailable"))
 
                         with ui.card().classes("w-full"):
                             ui.label(tr("details_params")).classes("text-subtitle1 text-weight-medium")
@@ -3067,10 +3628,19 @@ def results_panel() -> None:
                                     ui.button(tr("plot_wind_rose"), icon="air", on_click=generate_plot_wind_rose).props("outline")
                                     ui.button(tr("plot_elevation"), icon="terrain", on_click=generate_plot_elevation).props("outline")
                                     ui.button(tr("plot_speed_wind"), icon="speed", on_click=generate_plot_speed_wind).props("outline")
+                                    effort_available = active_run_id == str(state.get("simulation_result_run_id") or "")
+                                    effort_button = ui.button(tr("plot_effort"), icon="monitor_heart", on_click=generate_plot_effort).props("outline")
+                                    effort_button.set_enabled(effort_available)
+                                    if not effort_available:
+                                        effort_button.tooltip(tr("plot_effort_need_active_run"))
+                                    if power_comparison_enabled:
+                                        ui.button(tr("plot_power_comparison"), icon="bolt", on_click=generate_plot_power_comparison).props("outline")
                                     any_plot = any([
                                         state.get("plot_wind_rose_img"),
                                         state.get("plot_elevation_img"),
                                         state.get("plot_speed_wind_img"),
+                                        state.get("plot_power_comparison_img"),
+                                        effort_available and state.get("plot_effort_img"),
                                     ])
                                     if any_plot:
                                         ui.button(tr("plots_clear"), icon="delete_outline", on_click=lambda: (_clear_plots(), refresh_all())).props("flat color=grey")
@@ -3079,7 +3649,13 @@ def results_panel() -> None:
                                     ("plot_wind_rose_img", "plot_wind_rose"),
                                     ("plot_elevation_img", "plot_elevation"),
                                     ("plot_speed_wind_img", "plot_speed_wind"),
+                                    ("plot_power_comparison_img", "plot_power_comparison"),
+                                    ("plot_effort_img", "plot_effort"),
                                 ]:
+                                    if img_key == "plot_power_comparison_img" and not power_comparison_enabled:
+                                        continue
+                                    if img_key == "plot_effort_img" and not effort_available:
+                                        continue
                                     img_data = state.get(img_key)
                                     if img_data:
                                         with ui.expansion(tr(label_key), icon="image").classes("w-full"):
@@ -3108,6 +3684,21 @@ def results_panel() -> None:
 
                             if map_url and map_run_id == active_run_id:
                                 ui.label(tr("interactive_map_preview")).classes("text-caption text-grey-6")
+
+                        with ui.card().classes("w-full"):
+                            ui.label(tr("details_climbs")).classes("text-subtitle1 text-weight-medium")
+                            climbs_text = state.get("climbs_text")
+                            climbs_for_run = bool(climbs_text) and state.get("climbs_run_id") == active_run_id
+                            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                                ui.button(
+                                    tr("climbs_detect"),
+                                    icon="landscape",
+                                    on_click=detect_climbs_for_active_run,
+                                ).props("outline")
+                                if climbs_for_run:
+                                    ui.button(tr("climbs_clear"), icon="delete_outline", on_click=clear_climbs).props("flat color=grey")
+                            if climbs_for_run:
+                                ui.code(str(climbs_text), language="text").classes("w-full text-xs")
 
             with ui.tab_panel("history"):
                 with ui.column().classes("w-full gap-3"):
@@ -3211,6 +3802,6 @@ with ui.column().classes("w-full max-w-screen-2xl mx-auto p-6 gap-6"):
     main_content_panel()
 
 
-
+ui.query('body').classes('bg-yellow-50')
 
 ui.run(title=tr("app_title"), port=8081)
