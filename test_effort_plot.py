@@ -1,6 +1,11 @@
 import math
+import os
+from pathlib import Path
+import runpy
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import matplotlib
 matplotlib.use("Agg")
@@ -40,10 +45,10 @@ class HeartRateTests(unittest.TestCase):
 
 
 class EffortPlotTests(unittest.TestCase):
-    def plot(self, segments: list[dict], window: int = 1):
+    def plot(self, segments: list[dict], window: int = 1, include_heart_rate: bool = True):
         return plot_effort(
             segments, title="Effort", distance_label="km", power_label="W",
-            slope_label="%", heart_rate_label="bpm", window=window,
+            slope_label="%", heart_rate_label="bpm", window=window, include_heart_rate=include_heart_rate,
         )
 
     def test_three_curves_use_segment_midpoints_and_percent_slope(self) -> None:
@@ -76,6 +81,49 @@ class EffortPlotTests(unittest.TestCase):
     def test_missing_required_series_is_not_fabricated(self) -> None:
         with self.assertRaises(ValueError):
             self.plot([{"distance": 100, "power": 100}])
+
+    def test_simulation_excludes_recorded_heart_rate(self) -> None:
+        segments = [{"distance": 100, "power": 200, "slope_effective": 0.03, "heart_rate_bpm": 120}]
+        fig, axis = self.plot(segments, include_heart_rate=False)
+        self.addCleanup(plt.close, fig)
+        self.assertEqual(len(fig.axes), 2)
+        self.assertEqual([line.get_label() for line in axis.get_legend().get_lines()], ["W", "%"])
+        self.assertEqual(segments[0]["heart_rate_bpm"], 120)
+
+
+class EffortPlotRunModeTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.home = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.home.cleanup)
+        with patch.dict(os.environ, {"HOME": cls.home.name}), patch("nicegui.ui.run"):
+            cls.app = runpy.run_path(str(Path(__file__).with_name("nicebiwi.py")))
+
+    async def test_chart_includes_heart_rate_only_for_replays(self) -> None:
+        segments = [{"distance": 100, "power": 200, "slope_effective": 0.03, "heart_rate_bpm": 120}]
+        generate = self.app["generate_plot_effort"]
+
+        async def render(key, plot_fn, **kwargs):
+            self.assertEqual(key, "plot_effort_img")
+            fig, _ = plot_fn(segments, **kwargs)
+            self.addCleanup(plt.close, fig)
+            return len(fig.axes)
+
+        for kind, expected_axes in (
+            ("replay_no_weather", 3), ("replay_weather", 3),
+            ("future_no_weather", 2), ("future_weather", 2),
+        ):
+            with self.subTest(kind=kind):
+                result = []
+
+                async def capture(*args, **kwargs):
+                    result.append(await render(*args, **kwargs))
+
+                with patch.dict(generate.__globals__, {
+                    "get_active_run": lambda: {"kind": kind}, "_generate_plot": capture,
+                }):
+                    await generate()
+                self.assertEqual(result, [expected_axes])
 
 
 if __name__ == "__main__":

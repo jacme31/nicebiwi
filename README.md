@@ -58,7 +58,8 @@ Then open: <http://127.0.0.1:8081>
 - Simulation and Replay (if GPX contains timestamps)
 - Basic stats display (distance, timestamps, duration)
 - Optional charts and interactive map
-- A combined chart of calculated power, effective slope (terrain + wind), and recorded heart rate when present with timestamps in the GPX. Smoothing uses the window selected in the interface. In a future simulation, heart rate remains the GPX recording, not a prediction.
+- Background color (pale yellow, pale blue, or light grey) can be selected in the startup settings and is retained between launches.
+- A combined chart of calculated power and effective slope (terrain + wind). In replay, recorded heart rate is included when present with timestamps in the GPX; it is not shown in simulations. Smoothing uses the window selected in the interface.
 - In Details > Segment details, download the selected run's raw segments as CSV while they are still in memory. Distance (m) and time (s) are cumulative through each segment's end; missing sensor values are empty and slopes remain ratios (0.05 = 5%). The CSV uses UTF-8, comma separators and decimal points; select these options when importing into a spreadsheet if needed.
 - The buttons next to the title show recent Python server output and stop the server after confirmation. Logs are bounded in memory, are not saved, and do not include direct subprocess output. Browsers may prevent the tab from closing automatically.
 

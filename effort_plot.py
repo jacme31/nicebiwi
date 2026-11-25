@@ -93,6 +93,7 @@ def _smooth(values: list[float], window: int) -> list[float]:
 def plot_effort(
     segments: list[dict[str, Any]], *, title: str, distance_label: str,
     power_label: str, slope_label: str, heart_rate_label: str, window: int,
+    include_heart_rate: bool,
 ) -> tuple[Any, Any]:
     distances: list[float] = []
     power: list[float] = []
@@ -107,10 +108,12 @@ def plot_effort(
         distance_m += length
         for key, values, factor in (
             ("power", power, 1.0), ("slope_effective", slope, 100.0),
-            ("heart_rate_bpm", heart_rate, 1.0),
         ):
             value = segment.get(key)
             values.append(float(value) * factor if value is not None else math.nan)
+        if include_heart_rate:
+            value = segment.get("heart_rate_bpm")
+            heart_rate.append(float(value) if value is not None else math.nan)
 
     if not any(math.isfinite(value) for value in power) or not any(math.isfinite(value) for value in slope):
         raise ValueError("Calculated power or effective slope is unavailable")

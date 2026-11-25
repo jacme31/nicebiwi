@@ -114,6 +114,11 @@ GUI_SETTINGS_PATH = Path.home() / ".config" / "biwipy" / "GUIsettings.json"
 RUN_HISTORY_PATH = Path.home() / ".config" / "biwipy" / "run_history.json"
 MAX_RUN_HISTORY = 80
 REPLAY_RUN_KINDS = {"replay_no_weather", "replay_weather"}
+BACKGROUND_CLASSES = {
+    "yellow": "bg-yellow-50",
+    "blue": "bg-blue-50",
+    "grey": "bg-slate-50",
+}
 DEFAULT_PERSISTED_PARAMS = {
     "general_grib_dir": ".",
     "cyclist_params_dir": "/home/arquey/.config/biwipy/GUIparam/",
@@ -126,6 +131,7 @@ DEFAULT_PERSISTED_PARAMS = {
     "map_enable_animation": False,
     "map_distance_from_finish": False,
     "process_gpx_verbose": True,
+    "background_color": "yellow",
     "search_places": False,
     "places_pbf_urls": places_local.DEFAULT_PBF_URL,
     "places_data_dir": str(Path.home() / ".config" / "biwipy" / "places"),
@@ -777,6 +783,10 @@ def normalize_gui_settings(raw: dict[str, Any]) -> dict[str, Any]:
     cyclist_params_dir = str(raw.get("cyclist_params_dir", DEFAULT_PERSISTED_PARAMS["cyclist_params_dir"]))
     cyclist_params_dir = cyclist_params_dir.strip() or DEFAULT_PERSISTED_PARAMS["cyclist_params_dir"]
 
+    background_color = raw.get("background_color", DEFAULT_PERSISTED_PARAMS["background_color"])
+    if not isinstance(background_color, str) or background_color not in BACKGROUND_CLASSES:
+        raise ValueError(f"Invalid background color: {background_color}")
+
     return {
         "general_grib_dir": grib_dir,
         "cyclist_params_dir": cyclist_params_dir,
@@ -789,6 +799,7 @@ def normalize_gui_settings(raw: dict[str, Any]) -> dict[str, Any]:
         "map_enable_animation": _coerce_bool(raw.get("map_enable_animation"), DEFAULT_PERSISTED_PARAMS["map_enable_animation"]),
         "map_distance_from_finish": _coerce_bool(raw.get("map_distance_from_finish"), DEFAULT_PERSISTED_PARAMS["map_distance_from_finish"]),
         "process_gpx_verbose": _coerce_bool(raw.get("process_gpx_verbose"), DEFAULT_PERSISTED_PARAMS["process_gpx_verbose"]),
+        "background_color": background_color,
         "search_places": _coerce_bool(raw.get("search_places"), DEFAULT_PERSISTED_PARAMS["search_places"]),
         "places_pbf_urls": "\n".join(places_local.parse_urls(raw.get("places_pbf_urls"))) or DEFAULT_PERSISTED_PARAMS["places_pbf_urls"],
         "places_data_dir": str(raw.get("places_data_dir") or "").strip() or DEFAULT_PERSISTED_PARAMS["places_data_dir"],
@@ -814,6 +825,7 @@ def collect_persisted_settings_from_state() -> dict[str, Any]:
         "map_enable_animation": bool(params["map_enable_animation"]),
         "map_distance_from_finish": bool(params["map_distance_from_finish"]),
         "process_gpx_verbose": bool(params["process_gpx_verbose"]),
+        "background_color": str(params["background_color"]),
         "search_places": bool(params.get("search_places", False)),
         "places_data_dir": str(params.get("places_data_dir") or DEFAULT_PERSISTED_PARAMS["places_data_dir"]),
         "places_pbf_urls": str(params.get("places_pbf_urls") or DEFAULT_PERSISTED_PARAMS["places_pbf_urls"]),
@@ -1180,11 +1192,19 @@ def persist_runtime_defaults() -> None:
     save_gui_settings(settings)
 
 
+def apply_background_color() -> None:
+    color = state["params"]["background_color"]
+    ui.query("body").classes(
+        add=BACKGROUND_CLASSES[color], remove=" ".join(BACKGROUND_CLASSES.values()),
+    )
+
+
 def create_initial_settings() -> None:
     try:
         settings = normalize_gui_settings(state["setup_form"])
         save_gui_settings(settings)
         apply_persisted_settings(settings)
+        apply_background_color()
         state["setup_form"] = dict(settings)
         state["needs_setup"] = False
         state["setup_error"] = None
@@ -1913,6 +1933,7 @@ async def generate_plot_power_comparison() -> None:
 
 async def generate_plot_effort() -> None:
     gpx_name = state.get("gpx_name") or "Run"
+    active_run = get_active_run()
     await _generate_plot(
         "plot_effort_img",
         plot_effort,
@@ -1922,6 +1943,7 @@ async def generate_plot_effort() -> None:
         slope_label=tr("plot_effort_slope"),
         heart_rate_label=tr("plot_effort_heart_rate"),
         window=int(state["params"].get("smoothing_window", 17)),
+        include_heart_rate=active_run is not None and active_run.get("kind") in REPLAY_RUN_KINDS,
     )
 
 
@@ -3041,6 +3063,12 @@ def setup_panel() -> None:
             ui.label(tr("setup_load_error", error=state["setup_error"])).classes("text-caption text-red-7")
 
         with ui.column().classes("w-full gap-2"):
+            ui.select(
+                {color: tr(f"background_color_{color}") for color in BACKGROUND_CLASSES},
+                value=state["setup_form"]["background_color"],
+                label=tr("setup_background_color"),
+                on_change=lambda e: set_setup_field("background_color", str(e.value)),
+            ).classes("w-full")
             ui.input(
                 tr("general_grib_dir"),
                 value=state["setup_form"]["general_grib_dir"],
@@ -3802,6 +3830,6 @@ with ui.column().classes("w-full max-w-screen-2xl mx-auto p-6 gap-6"):
     main_content_panel()
 
 
-ui.query('body').classes('bg-yellow-50')
+apply_background_color()
 
 ui.run(title=tr("app_title"), port=8081)
