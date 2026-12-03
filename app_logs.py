@@ -29,7 +29,14 @@ class TeeStream(io.TextIOBase):
         self._log = log
 
     def write(self, text: str) -> int:
-        written = self._stream.write(text)
+        try:
+            written = self._stream.write(text)
+        except UnicodeEncodeError:
+            # On Windows with charmap encoding, replace unencodable characters
+            encoding = self._stream.encoding or 'utf-8'
+            encoded = text.encode(encoding, errors='replace')
+            self._stream.write(encoded.decode(encoding, errors='replace'))
+            written = len(text)
         self._log.append(text[:written])
         return written
 

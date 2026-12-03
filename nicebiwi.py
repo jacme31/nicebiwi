@@ -2862,6 +2862,7 @@ def open_shutdown_confirmation() -> None:
                 )
             finally:
                 app.shutdown()
+                # os._exit(0)
 
         with ui.row().classes("w-full justify-end"):
             ui.button(tr("action_cancel"), on_click=dialog.close).props("flat")
